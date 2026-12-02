@@ -1214,3 +1214,13 @@ Recorded answer: laban
       ))
 
   )
+
+(deftest recursion-through-a-first-body-goal-test
+  (testing "a recursive call in first body position descends a compound term"
+    (initialize-prolog)
+    (<- (walk end done))
+    (<- (walk (c ?h ?t) ?x) (walk ?t ?x))
+    (is (= '[done] (? ?x (walk (c a (c b (c d end))) ?x))))
+    (<- (count-up end z))
+    (<- (count-up (c ?h ?t) (s ?n)) (count-up ?t ?n))
+    (is (= '[(s (s (s z)))] (? ?n (count-up (c a (c b (c d end))) ?n))))))

@@ -2148,7 +2148,12 @@
               goals (rest goals)
               goal-index assn-index ; Gathered into stack frame.
               body-index goal-index ; Gathered into body remainder.
-              assertion-matches (goal-assertion-matches assn-index goal bindings)
+              ;; The body's first goal matches at the NEXT index, as every
+              ;; later body goal does (`process-assertion-success`).  Matching
+              ;; it at `assn-index` renamed a recursive call's ?vars onto the
+              ;; calling assertion's, so recursion whose first body goal
+              ;; descends a compound term failed at the second level.
+              assertion-matches (goal-assertion-matches (inc assn-index) goal bindings)
               leash-report (with-out-str
                              ;; (leash-assertion-head assn-index head goals goal bindings)
                              (leash-assertion-body
