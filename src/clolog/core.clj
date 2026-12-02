@@ -928,8 +928,30 @@
 ;;; right-hand (evaluated) subforms---not `goal-form`,
 ;;; `assn-form`. (misnomers, strictly)
 ;;;
+;;; Off by default, as in most Prologs.  Bound true, a binding that
+;;; would make a term contain its own ?var fails instead of creating a
+;;; cyclic term, which de-reference would then follow forever.
+(def ^:dynamic *occurs-check* false)
+
+(defn- occurs-in? [i?var term]
+  (cond (i?var? term) (= i?var term)
+        (sequential? term) (boolean (some #(occurs-in? i?var %) term))
+        :else false))
+
+(defn- cyclic-binding? [bindings goal-form assn-form]
+  (let [g (de-reference bindings goal-form)
+        a (de-reference bindings assn-form)]
+    (or (and (i?var? g) (sequential? a) (occurs-in? g a))
+        (and (i?var? a) (sequential? g) (occurs-in? a g)))))
+
+(declare i?var-updated-bindings*)
+
 ;;; Called when at least one of `goal-form`, `assn-form` is an i?var.
 (defn- i?var-updated-bindings [bindings goal-form assn-form]
+  (when-not (and *occurs-check* (cyclic-binding? bindings goal-form assn-form))
+    (i?var-updated-bindings* bindings goal-form assn-form)))
+
+(defn- i?var-updated-bindings* [bindings goal-form assn-form]
   (if (i?var? assn-form)
     (if-not (i?var? goal-form)
       ;; Write concrete `goal-form` to `assn-form` i?var.
@@ -1124,7 +1146,22 @@
   (when *answers-countdown*
     (swap! *answers-countdown* dec)))
 
+(def ^:dynamic *discard-equivalent-answers*
+  "True (the default), an answer equivalent to one already found is
+  discarded. False, it is kept, as Prolog keeps it: with
+  `*discard-subsumed-answers*` also false, every answer is returned, in
+  order."
+  true)
+
+(declare adjudicate-answer*)
+
 (defn- adjudicate-answer [answer]
+  (if (or *discard-equivalent-answers* *discard-subsumed-answers*)
+    (adjudicate-answer* answer)
+    (do (record-answer answer)
+        :different)))
+
+(defn- adjudicate-answer* [answer]
   ;; Does `answer` unify with any existing answer?  If so, then...
   ;;
   ;; - Duplicate answer if ?vars get bound to ?vars, only (technicaly,
@@ -1174,6 +1211,31 @@
                 ;; `:different`.)
                 (do (record-answer answer)
                     :different)))))))))
+
+(def ^:dynamic *eval-non-ground*
+  "Bound true, `truthy?` and `evals-from?` evaluate a form that still holds
+  unbound ?vars. Each reaches Clojure as a symbol ?name@index, one per
+  unbound ?var (so `=` compares them by identity), and so must sit in quoted
+  data. In a result, such a symbol is a fresh ?var. False, the default,
+  they fail on such a form."
+  false)
+
+(defn- symbolize-unbound
+  "`form` with each i?var in it replaced by its ?name@index symbol."
+  [form]
+  (cond (i?var? form) (symbol (str (:?var form) "@" (:index form)))
+        (vector? form) (mapv symbolize-unbound form)
+        (seq? form) (apply list (map symbolize-unbound form))
+        (map? form) (into {} (map (fn [[k v]] [(symbolize-unbound k) (symbolize-unbound v)]) form))
+        :else form))
+
+(defn- eval-clojure-form [form]
+  (eval (if *eval-non-ground* (symbolize-unbound form) form)))
+
+(def ^:dynamic *step-check*
+  "A function of no arguments called before each search step, or nil. It
+  ends a search by throwing: a deadline or a step budget."
+  nil)
 
 (def ^:dynamic *leash*
   "When truthy, during query execution, write informative reports to
@@ -1750,9 +1812,9 @@
           else-frame (second goal)
           ;; Unnecessary: assertion-matches nil
           continuation (splice-out-continuation continuation else-frame)
-          body-remainder (first body-remainders) ; Has at least `(succeed-if)`.
+          body-remainder (first body-remainders) ; Has at least `(then ...) (succeed-if)`.
           capos (:capos body-remainder)
-          goal '(succeed-if) ; Simplify `(sys-and (succeed-if))`.
+          goal (first (:goals body-remainder))
           goals (rest (:goals body-remainder))
           body-remainders (rest body-remainders)
           body-index goal-index]
@@ -1791,11 +1853,16 @@
           else-frame continuation
           body-remainder (first body-remainders)
           capos (:capos body-remainder)
+          ;; The else frame is dropped BEFORE the then branch runs: the
+          ;; then branch's choice points capture the continuation as it is
+          ;; when they are made, so dropping it after them left it under
+          ;; them, and backtracking out of the then branch took the else
+          ;; branch even though the condition had succeeded.
           goals `((~'sys-and ; System-level `and`.
-                   ~then-goal
                    ;; Throw (private) system-level `else-frame` into
                    ;; system-level special predicate `drop-else`.
                    (~'drop-else ~else-frame)
+                   ~then-goal
                    (~'succeed-if))
                   ~@(:goals body-remainder))
           body-remainders (rest body-remainders)
@@ -1879,8 +1946,8 @@
           goal nil ; Gathered.
           clojure-form (de-reference bindings clojure-form)
           _side-effect (leash-special special-form-depth goal-index "Entering" special-form-stack bindings)
-          grounded? (ground? clojure-form)
-          success? (and grounded? (eval clojure-form))]
+          grounded? (or *eval-non-ground* (ground? clojure-form))
+          success? (and grounded? (eval-clojure-form clojure-form))]
       (if success?
         (do
           (leash-special special-form-depth goal-index "Succeeded" special-form-stack bindings)
@@ -1948,8 +2015,8 @@
           logic-form (de-reference bindings logic-form)
           clojure-form (de-reference bindings clojure-form)
           _side-effect (leash-special special-form-depth goal-index "Entering" special-form-stack bindings)]
-      (if (ground? clojure-form)
-        (let [clojure-result (eval clojure-form)
+      (if (or *eval-non-ground* (ground? clojure-form))
+        (let [clojure-result (eval-clojure-form clojure-form)
               ;; In case we introduce any ?vars.  Because we've
               ;; required `clojure-form` to be ground, we needn't
               ;; worry that we'll indexify an i?var.  FUTURE: Consider
@@ -2176,7 +2243,16 @@
         ;; From the first remainder, pop off one goal for the stack
         ;; frame.
         (let [body-remainder (first body-remainders)
-              body-remainders (rest body-remainders)]
+              body-remainders (rest body-remainders)
+              ;; The remainder can be more than one level up: an
+              ;; assertion whose last goal succeeded has no remainder of
+              ;; its own (a tail call), so it never exits through here.
+              ;; Export each such skipped level in turn, up to the
+              ;; remainder's, before `with-body-remainder` drops the
+              ;; levels below it, or their bindings are lost.
+              bindings (reduce (fn [bindings k] (rename-unbound-?vars k bindings))
+                               bindings
+                               (range (dec goal-index) (:body-index body-remainder) -1))]
           (with-body-remainder body-remainder
             (let [goal-index body-index ; Gathered into stack frame.
                   assn-index (inc goal-index)
@@ -2239,6 +2315,7 @@
 (defn- process-stack-frame [stack-frame]
   (when debugging-stack?
     (pprint ["process-stack-frame" stack-frame]))
+  (when *step-check* (*step-check*))
   (with-stack-frame stack-frame
     ;; Not working as expected.
     ;; #dbg ^{:break/when (> goal-index *stack-index-limit*)}

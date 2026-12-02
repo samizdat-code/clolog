@@ -1224,3 +1224,83 @@ Recorded answer: laban
     (<- (count-up end z))
     (<- (count-up (c ?h ?t) (s ?n)) (count-up ?t ?n))
     (is (= '[(s (s (s z)))] (? ?n (count-up (c a (c b (c d end))) ?n))))))
+
+(deftest occurs-check-test
+  (testing "with *occurs-check*, a binding that would make a term contain its own ?var fails"
+    (initialize-prolog)
+    (<- (p ?x (f ?x)))
+    (binding [*occurs-check* true]
+      (is (= [] (? ?x (same ?x (f ?x)))))
+      (is (= [] (? [?x ?y] (same ?x (f ?y)) (same ?y (g ?x)))))
+      (is (= [] (? ?y (p ?y ?y))))
+      (is (= '[(f a)] (? ?x (same ?x (f ?y)) (same ?y a)))))))
+
+(deftest eval-non-ground-test
+  (testing "with *eval-non-ground*, truthy? and evals-from? see each unbound ?var as one symbol"
+    (initialize-prolog)
+    (is (= [] (? true (truthy? (= '?x '?x)))))
+    (binding [*eval-non-ground* true]
+      (is (= '[true] (? true (truthy? (= '?x '?x)))))
+      (is (= [] (? true (truthy? (= '?x '?y)))))
+      (is (= '[true] (? true (same ?x ?y) (truthy? (= '?x '?y)))))
+      (is (= '[[1 true]] (? [?n ?b] (evals-from? ?n 1) (evals-from? ?b (symbol? '?z)))))
+      (testing "a symbol in a result is a fresh ?var, not the unbound one"
+        (is (= 1 (count (? [?r ?z] (evals-from? ?r (list 'f '?z))))))))))
+
+(deftest step-check-test
+  (testing "*step-check* runs on every search step, so it can end a runaway search"
+    (initialize-prolog)
+    (<- (loop ?x) (loop ?x))
+    (let [steps (atom 0)]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"enough"
+            (binding [*step-check* #(when (> (swap! steps inc) 1000)
+                                      (throw (ex-info "enough" {})))]
+              (? ?x (loop ?x)))))
+      (is (> @steps 1000)))))
+
+(deftest if-never-takes-else-once-its-condition-succeeds-test
+  (testing "backtracking out of a then branch does not fall into the else branch"
+    (initialize-prolog)
+    (binding [*discard-subsumed-answers* false]
+      (is (= '[[1 2]] (? [?x ?y] (if (true) (and (same ?x 1) (same ?y 2)) (true)))))
+      (is (= '[1] (? ?x (if (true) (and (same ?x 1) (true)) (same ?x 3)))))
+      (is (= '[] (? ?x (if (true) (false) (same ?x 3)))))
+      (is (= '[1 2] (? ?x (if (true) (or (same ?x 1) (same ?x 2)) (same ?x 3)))))
+      (is (= '[3] (? ?x (if (false) (same ?x 1) (same ?x 3))))))))
+
+(deftest recursion-inside-a-special-form-test
+  (testing "a recursive call wrapped in and/or/if/first keeps the bindings its deeper levels export"
+    (initialize-prolog)
+    (<- (mk 0 ()))
+    (<- (mk ?n (?h & ?t)) (truthy? (> ?n 0)) (evals-from? ?m (dec ?n)) (mk ?m ?t))
+    (let [two? #(and (= 1 (count %)) (= 2 (count (first %))))]
+      (is (two? (? ?l (mk 2 ?l))))
+      (is (two? (? ?l (and (mk 2 ?l)))))
+      (is (two? (? ?l (and (true) (mk 2 ?l)))))
+      (is (two? (? ?l (or (mk 2 ?l)))))
+      (is (two? (? ?l (first (mk 2 ?l)))))
+      (is (two? (? ?l (if (true) (mk 2 ?l) (false)))))
+      (is (two? (? ?l (if (false) (true) (mk 2 ?l))))))))
+
+(deftest tail-call-exports-through-every-level-test
+  (testing "a goal after a tail-recursive call neither loses nor overwrites its bindings"
+    (initialize-prolog)
+    (<- (mk 0 ()))
+    (<- (mk ?n (?h & ?t)) (truthy? (> ?n 0)) (evals-from? ?m (dec ?n)) (mk ?m ?t))
+    (<- (two ?l ?k) (mk 1 ?l) (mk 2 ?k))
+    (let [[[l k]] (? [?l ?k] (mk 1 ?l) (mk 2 ?k))]
+      (is (= 1 (count l)))
+      (is (= 2 (count k))))
+    (let [[[l k]] (? [?l ?k] (two ?l ?k))]
+      (is (= 1 (count l)))
+      (is (= 2 (count k))))))
+
+(deftest every-answer-test
+  (testing "with neither discard, every answer is kept, in order, duplicates included"
+    (initialize-prolog)
+    (<- (m ?x (?x & ?_)))
+    (<- (m ?x (?_ & ?t)) (m ?x ?t))
+    (is (= '[a] (? ?x (m ?x (a a)))))
+    (binding [*discard-subsumed-answers* false
+              *discard-equivalent-answers* false]
+      (is (= '[a a] (? ?x (m ?x (a a))))))))
